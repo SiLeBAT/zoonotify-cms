@@ -98,6 +98,7 @@
       "type": "string",
       "required": true,
       "unique": true,
+      "private": true,
       "pluginOptions": {
         "i18n": {
           "localized": true

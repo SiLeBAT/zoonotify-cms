@@ -1,24 +1,39 @@
-
 name: Continuous Delivery Workflow QA
 
+# Auto-deploys develop to QA on every push. Manual dispatch on an rc-* branch
+# doubles as the "stabilize the release candidate on QA" step (ADR 0001, step 3).
 on:
   workflow_dispatch:
   push:
     branches:
       - develop
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-qa
+  cancel-in-progress: true
+
 jobs:
   build:
     name: 'Builds the strapi CMS'
     runs-on: ubuntu-latest
+    # Expose the pinned Node version (from .nvmrc) to the deploy job.
+    outputs:
+      node_version: ${{ steps.nvmrc.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20.19.5'
+          node-version-file: '.nvmrc'
+          cache: 'yarn'
+      - name: Read Node version from .nvmrc
+        id: nvmrc
+        run: echo "version=$(cat .nvmrc)" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
-        run: yarn install
+        run: yarn install --frozen-lockfile
       - name: Build
         run: yarn build
 
@@ -26,6 +41,7 @@ jobs:
     name: 'Deploy to QA'
     runs-on: ubuntu-latest
     needs: build
+    environment: QA
     timeout-minutes: 25
     steps:
       # we need the branch name you just pushed (develop or PR head)
@@ -35,32 +51,41 @@ jobs:
         run: echo "branch=${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}" >> $GITHUB_OUTPUT
 
       - name: Deploy to QA
-        uses: appleboy/ssh-action@v0.1.10
+        uses: appleboy/ssh-action@334f9259f2f8eb3376d33fa4c684fff373f2c2a6 # v0.1.10
         with:
-          host: ${{ secrets.QA_SERVER }}
-          username: ${{ secrets.QA_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          port: ${{ secrets.QA_PORT }}
+          host: ${{ secrets.QA_SSH_HOST }}
+          username: ${{ secrets.QA_SSH_USER }}
+          key: ${{ secrets.QA_SSH_KEY }}
+          port: ${{ vars.QA_SSH_PORT }}
           command_timeout: 30m
           debug: true
           script: |
             set -x
 
-            APP_DIR="${{ secrets.QA_PATH }}"
+            APP_DIR="${{ vars.QA_DEPLOY_DIR }}"
             REPO_URL="https://github.com/SiLeBAT/zoonotify-cms.git"
             BRANCH="${{ steps.extract_branch.outputs.branch }}"
+            # Node version comes from the repo's .nvmrc (via the build job).
+            NODE_VERSION="${{ needs.build.outputs.node_version }}"
 
             # load shell profile if present
             [ -f ~/.bashrc ] && . ~/.bashrc || true
             [ -f ~/.profile ] && . ~/.profile || true
 
-            # ensure Node 20.19.5 on the server if nvm exists (avoids engine mismatch)
+            # ensure the pinned Node version on the server (avoids engine mismatch)
             export NVM_DIR="$HOME/.nvm"
             if [ -s "$NVM_DIR/nvm.sh" ]; then
-              . "$NVM_DIR/nvm.sh"
-              nvm install 20.19.5
-              nvm use 20.19.5
+              # Match the prod deploy: source with --no-use so nvm's auto-use
+              # (which returns non-zero when no default alias is set) cannot
+              # abort the script, then select the pinned Node version.
+              . "$NVM_DIR/nvm.sh" --no-use
+              nvm install "$NODE_VERSION"
+              nvm use "$NODE_VERSION"
             fi
+
+            # Match the prod deploy: put yarn on PATH, since the non-interactive
+            # SSH shell doesn't run the ~/.bashrc lines that add it.
+            export PATH="$HOME/.yarn/bin:$PATH"
 
             echo "==> Fresh clone into $APP_DIR"
             cd ~
@@ -75,6 +100,17 @@ jobs:
             git fetch origin
             git checkout "$BRANCH" || git checkout -B "$BRANCH" "origin/$BRANCH"
             git pull --ff-only || true
+
+            # QA reports the deployed commit instead of the package version:
+            # version-injector reads .commit-hash and sends it as the
+            # `cms-commit` response header, which the client footer shows.
+            # Production never writes the file, so it keeps reporting the
+            # version. Deliberately NOT an .env entry -- appending to .env
+            # glues onto the last credential line when that file has no
+            # trailing newline, which fails silently.
+            echo "==> Record deployed commit"
+            git rev-parse --short HEAD > .commit-hash
+            echo "Stamped .commit-hash: $(cat .commit-hash)"
 
             bash ./deploy.sh
 
